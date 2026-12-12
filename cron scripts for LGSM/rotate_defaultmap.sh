@@ -1,83 +1,119 @@
 #!/bin/bash
 set -e
+export LC_ALL=C
 
-# Path to your LGSM insserver.cfg for THIS server
-CFG="/home/USERNAME/lgsm/config-lgsm/insserver/insserver.cfg"
-TMP="${CFG}.tmp"
+# Install this script alongside the insserver launcher in the instance's home.
+instance_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+serverfiles="$instance_dir/serverfiles"
+game_dir="$serverfiles/insurgency"
+mapcycle="$game_dir/coop_custom.txt"
+cfg="$instance_dir/lgsm/config-lgsm/insserver/insserver.cfg"
 
-# Path to your coop_custom.txt mapcycle
-MAPCYCLE="/home/USERNAME/serverfiles/insurgency/coop_custom.txt"
+fail() {
+	printf '%s\n' "$*" >&2
+	exit 1
+}
 
-# Global array for usable maps
-MAPS=()
+case "${1-}" in
+	''|--dry-run) ;;
+	*) fail "Usage: $0 [--dry-run]" ;;
+esac
 
-read_mapcycle() {
-	local file="$MAPCYCLE"
-	local line trimmed no_comment
+[[ -f "$mapcycle" && -r "$mapcycle" ]] || fail "Cannot read mapcycle: $mapcycle"
+[[ -f "$cfg" && -r "$cfg" ]] || fail "Cannot read instance config: $cfg"
+cfg="$(readlink -f -- "$cfg")"
 
-	MAPS=()
+map_dirs=("$game_dir/maps" "$game_dir"/custom/*/maps "$game_dir"/content/*/maps)
 
-	if [ ! -f "$file" ]; then
-		echo "Mapcycle file not found: $file" >&2
-		return 1
+# LinuxGSM starts Insurgency with -workshop. Check cached BSPs for IDs in the
+# server's subscription list. A download in the cache alone is insufficient.
+subscriptions="$game_dir/subscribed_file_ids.txt"
+id_pattern='^[[:blank:]]*([0-9]+)[[:blank:]]*$'
+if [[ -f "$subscriptions" && -r "$subscriptions" ]]; then
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		line="${line%$'\r'}"
+		line="${line#$'\xef\xbb\xbf'}"
+		if [[ ${line%%//*} =~ $id_pattern ]]; then
+			map_dirs+=("$serverfiles/steamapps/workshop/content/222880/${BASH_REMATCH[1]}/maps")
+		fi
+	done < "$subscriptions"
+fi
+
+declare -A map_files=()
+for dir in "${map_dirs[@]}"; do
+	for bsp in "$dir"/*.bsp; do
+		[[ -f "$bsp" && -r "$bsp" && -s "$bsp" ]] || continue
+		name="${bsp##*/}"
+		map_files["${name%.bsp}"]="$bsp"
+	done
+done
+
+choices=()
+line_number=0
+entry_pattern='^[[:blank:]]*([A-Za-z0-9_-]+)[[:blank:]]+checkpoint[[:blank:]]*$'
+while IFS= read -r line || [[ -n "$line" ]]; do
+	line_number=$((line_number + 1))
+	line="${line%$'\r'}"
+	line="${line#$'\xef\xbb\xbf'}"
+	line="${line%%//*}"
+	line="${line#"${line%%[![:blank:]]*}"}"
+	case "$line" in
+		''|\#*|\;*) continue ;;
+	esac
+
+	if [[ ! $line =~ $entry_pattern ]]; then
+		printf '%s:%d: skipped malformed Checkpoint entry %q\n' "$mapcycle" "$line_number" "$line" >&2
+		continue
 	fi
-
-	while IFS= read -r line; do
-		# Trim leading spaces
-		trimmed="${line#"${line%%[![:space:]]*}"}"
-
-		# Skip empty lines
-		[ -z "$trimmed" ] && continue
-
-		# Skip lines where first non-space char is a comment marker
-		case "$trimmed" in
-			\#*|\;*|//*) continue ;;
-		esac
-
-		# Strip inline // comments (map names won't contain "//")
-		no_comment="${trimmed%%//*}"
-		# Trim trailing spaces from no_comment
-		no_comment="${no_comment%"${no_comment##*[![:space:]]}"}"
-
-		[ -z "$no_comment" ] && continue
-
-		# At this point no_comment should look like:
-		#   "ministry_coop checkpoint"
-		#   "ins_desert_atrocity_a1 checkpoint"
-		MAPS+=("$no_comment")
-	done < "$file"
-
-	if [ ${#MAPS[@]} -eq 0 ]; then
-		echo "No usable maps found in $file" >&2
-		return 1
+	map="${BASH_REMATCH[1]}"
+	if [[ -z ${map_files[$map]-} ]]; then
+		printf '%s:%d: skipped %s (no matching installed BSP)\n' "$mapcycle" "$line_number" "$map" >&2
+		continue
 	fi
-}
+	choices+=("$map")
+done < "$mapcycle"
 
-# ---- pick a random map from mapcycle ----
+count=${#choices[@]}
+(( count > 0 )) || fail "No eligible Checkpoint maps in $mapcycle. Left $cfg unchanged."
+map="${choices[RANDOM % count]}"
+choice="$map checkpoint"
 
-read_mapcycle
-
-NUM=${#MAPS[@]}
-IDX=$(( RANDOM % NUM ))
-CHOICE=${MAPS[$IDX]}
-
-echo "[$(date)] Picking new defaultmap from mapcycle: \"$CHOICE\""
-
-# Replace the defaultmap line in a safe way
-awk -v new="defaultmap=\"$CHOICE\"" '
-BEGIN {done=0}
-{
-	if (!done && $0 ~ /^defaultmap="/) {
-		print new
-		done=1
-	} else {
-		print
+rewrite_config() {
+	awk -v choice="$choice" '
+	/^[[:blank:]]*(export[[:blank:]]+)?defaultmap=/ {
+		if (++assignments > 1) {
+			print "Multiple defaultmap assignments in " FILENAME > "/dev/stderr"
+			exit 1
+		}
+		match($0, /^[[:blank:]]*(export[[:blank:]]+)?defaultmap=/)
+		prefix = substr($0, 1, RLENGTH)
+		value = substr($0, RLENGTH + 1)
+		if (value !~ /^("[^"]*"|\047[^\047]*\047|[A-Za-z0-9_.\/-]*)([[:blank:]]+#.*|[[:blank:]]*)$/) {
+			print "Unsupported defaultmap assignment in " FILENAME > "/dev/stderr"
+			exit 1
+		}
+		match(value, /^("[^"]*"|\047[^\047]*\047|[A-Za-z0-9_.\/-]*)/)
+		print prefix "\"" choice "\"" substr(value, RLENGTH + 1)
+		next
 	}
+	{ print }
+	END { if (!assignments) print "defaultmap=\"" choice "\"" }
+	' "$cfg"
 }
-END {
-	if (!done) {
-		# no defaultmap line found, append one
-		print new
-	}
-}
-' "$CFG" > "$TMP" && mv "$TMP" "$CFG"
+
+if [[ ${1-} == --dry-run ]]; then
+	rewrite_config > /dev/null
+	printf '[%s] Would set defaultmap="%s" in %s (%d eligible entries)\n' "$(date)" "$choice" "$cfg" "$count"
+	exit 0
+fi
+
+tmp="$(mktemp -- "${cfg}.XXXXXX")"
+trap 'rm -f -- "$tmp"' EXIT
+rewrite_config > "$tmp"
+bash -n -- "$tmp"
+cp --attributes-only --preserve=mode,ownership -- "$cfg" "$tmp"
+bsp="${map_files[$map]}"
+[[ -f "$bsp" && -r "$bsp" && -s "$bsp" ]] || fail "Selected BSP disappeared: $bsp"
+mv -fT -- "$tmp" "$cfg"
+trap - EXIT
+printf '[%s] Set defaultmap="%s" in %s (%d eligible entries)\n' "$(date)" "$choice" "$cfg" "$count"
